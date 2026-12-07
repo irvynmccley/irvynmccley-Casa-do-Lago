@@ -19,6 +19,7 @@ export interface CondominioAdjustment {
 export interface PartnerFixedInstallment {
   enabled: boolean;
   value: number;
+  effectiveFrom?: string; // Formato 'YYYY-MM' (mês de início da vigência)
   description?: string;
   updatedAt?: string;
   updatedBy?: string;
@@ -120,9 +121,18 @@ export function sanitizeFinancialSettings(parsed: any): FinancialSettings {
     (['Jorge', 'Mccley', 'Jan', 'Saulo'] as Person[]).forEach(person => {
       if (raw[person] && typeof raw[person] === 'object') {
         const item = raw[person];
+        const enabled = Boolean(item.enabled);
+        const rawEffectiveFrom = typeof item.effectiveFrom === 'string' && /^\d{4}-\d{2}$/.test(item.effectiveFrom.trim())
+          ? item.effectiveFrom.trim()
+          : undefined;
+        const derivedFromUpdatedAt = typeof item.updatedAt === 'string' && /^\d{4}-\d{2}/.test(item.updatedAt)
+          ? item.updatedAt.slice(0, 7)
+          : undefined;
+
         partnerFixedInstallments[person] = {
-          enabled: Boolean(item.enabled),
+          enabled,
           value: typeof item.value === 'number' && !isNaN(item.value) && item.value >= 0 ? Number(item.value) : 0,
+          effectiveFrom: rawEffectiveFrom || (enabled ? derivedFromUpdatedAt : undefined),
           description: typeof item.description === 'string' ? item.description : '',
           updatedAt: item.updatedAt || undefined,
           updatedBy: item.updatedBy || undefined
@@ -471,9 +481,36 @@ export async function savePartnerFixedInstallments(
   userName: string = 'Administrador'
 ): Promise<FinancialSettings> {
   const current = getStoredFinancialSettings();
+  const currentMonthKey = format(new Date(), 'yyyy-MM');
+  const nowIso = new Date().toISOString();
+
+  const normalizedInstallments = { ...DEFAULT_PARTNER_FIXED_INSTALLMENTS } as Record<Person, PartnerFixedInstallment>;
+  (['Jorge', 'Mccley', 'Jan', 'Saulo'] as Person[]).forEach(p => {
+    const incoming = installments[p] || DEFAULT_PARTNER_FIXED_INSTALLMENTS[p];
+    const existing = current.partnerFixedInstallments?.[p];
+    const enabled = Boolean(incoming.enabled);
+    const validEffectiveFrom =
+      (incoming.effectiveFrom && /^\d{4}-\d{2}$/.test(incoming.effectiveFrom.trim()))
+        ? incoming.effectiveFrom.trim()
+        : (existing?.effectiveFrom && /^\d{4}-\d{2}$/.test(existing.effectiveFrom.trim()))
+          ? existing.effectiveFrom.trim()
+          : (existing?.updatedAt && /^\d{4}-\d{2}/.test(existing.updatedAt))
+            ? existing.updatedAt.slice(0, 7)
+            : currentMonthKey;
+
+    normalizedInstallments[p] = {
+      enabled,
+      value: enabled ? Math.max(0, Number(incoming.value) || 0) : 0,
+      effectiveFrom: enabled ? validEffectiveFrom : incoming.effectiveFrom,
+      description: incoming.description || '',
+      updatedAt: incoming.updatedAt || existing?.updatedAt || nowIso,
+      updatedBy: incoming.updatedBy || userName
+    };
+  });
+
   const updated: FinancialSettings = {
     ...current,
-    partnerFixedInstallments: installments
+    partnerFixedInstallments: normalizedInstallments
   };
 
   try {
@@ -485,8 +522,8 @@ export async function savePartnerFixedInstallments(
   // Registra na trilha de auditoria
   try {
     const activePartners = (['Jorge', 'Mccley', 'Jan', 'Saulo'] as Person[])
-      .filter(p => installments[p]?.enabled && installments[p]?.value > 0)
-      .map(p => `${p}: R$ ${installments[p].value.toFixed(2)}${installments[p].description ? ` (${installments[p].description})` : ''}`);
+      .filter(p => normalizedInstallments[p]?.enabled && normalizedInstallments[p]?.value > 0)
+      .map(p => `${p}: R$ ${normalizedInstallments[p].value.toFixed(2)} (desde ${normalizedInstallments[p].effectiveFrom || currentMonthKey})${normalizedInstallments[p].description ? ` (${normalizedInstallments[p].description})` : ''}`);
 
     auditLogger.logUpdate({
       entity: 'Configuração',
@@ -520,19 +557,33 @@ export async function updateSinglePartnerFixedInstallment(
   enabled: boolean,
   value: number,
   description?: string,
-  userName: string = 'Administrador'
+  userName: string = 'Administrador',
+  effectiveFrom?: string
 ): Promise<FinancialSettings> {
   const current = getStoredFinancialSettings();
   const currentMap = { ...(current.partnerFixedInstallments || DEFAULT_PARTNER_FIXED_INSTALLMENTS) };
+  const existing = currentMap[person];
+  const currentMonthKey = format(new Date(), 'yyyy-MM');
+
+  const resolvedEffectiveFrom =
+    (effectiveFrom && /^\d{4}-\d{2}$/.test(effectiveFrom.trim()))
+      ? effectiveFrom.trim()
+      : (existing?.effectiveFrom && /^\d{4}-\d{2}$/.test(existing.effectiveFrom.trim()))
+        ? existing.effectiveFrom.trim()
+        : (existing?.updatedAt && /^\d{4}-\d{2}/.test(existing.updatedAt))
+          ? existing.updatedAt.slice(0, 7)
+          : currentMonthKey;
 
   currentMap[person] = {
     enabled,
     value: enabled ? (Math.max(0, value) || 0) : 0,
+    effectiveFrom: enabled ? resolvedEffectiveFrom : existing?.effectiveFrom,
     description: description || '',
     updatedAt: new Date().toISOString(),
     updatedBy: userName
   };
 
+  return savePartnerFixedInstallments(currentMap, userName);
 }
  
 /**
@@ -592,11 +643,20 @@ export function calculateMonthlyPartnerDues(
   const fixedCostsTotal = calculateFixedCostsForMonth(monthKey, s);
 
   const pFixed = s.partnerFixedInstallments;
-  // A regra de parcela fixa é aplicada no mês vigente em diante (ou em qualquer mês configurado explicitamente)
-  const isCurrentOrFuture = monthKey >= currentMonthKey;
-
-  const activeFixedPartners = isCurrentOrFuture && pFixed
-    ? partners.filter(p => pFixed[p]?.enabled && Number(pFixed[p].value) > 0)
+  // A regra de parcela fixa é aplicada a partir do mês de vigência (effectiveFrom) de cada sócio
+  // (fallback: mês de updatedAt quando configurado anteriormente, preservando meses históricos anteriores)
+  const activeFixedPartners = pFixed
+    ? partners.filter(p => {
+        const cfg = pFixed[p];
+        if (!cfg?.enabled || !(Number(cfg.value) > 0)) return false;
+        const effectiveFrom =
+          (cfg.effectiveFrom && /^\d{4}-\d{2}$/.test(cfg.effectiveFrom.trim()))
+            ? cfg.effectiveFrom.trim()
+            : (cfg.updatedAt && /^\d{4}-\d{2}/.test(cfg.updatedAt))
+              ? cfg.updatedAt.slice(0, 7)
+              : currentMonthKey;
+        return monthKey >= effectiveFrom;
+      })
     : [];
 
   const hasActivePartnerFixed = activeFixedPartners.length > 0;

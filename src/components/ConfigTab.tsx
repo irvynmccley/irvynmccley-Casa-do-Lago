@@ -141,6 +141,17 @@ export function ConfigTab({
     }, 0);
   }, [partnerInstallments]);
 
+  const getDefaultEffectiveMonth = (item?: PartnerFixedInstallment) => {
+    if (item?.effectiveFrom && /^\d{4}-\d{2}$/.test(item.effectiveFrom)) {
+      return item.effectiveFrom;
+    }
+    if (item?.updatedAt && /^\d{4}-\d{2}/.test(item.updatedAt)) {
+      return item.updatedAt.slice(0, 7);
+    }
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  };
+
   const handleTogglePartner = async (person: Person) => {
     const current = partnerInstallments[person] || { enabled: false, value: 0, description: '' };
     const nextEnabled = !current.enabled;
@@ -148,7 +159,8 @@ export function ConfigTab({
       ...partnerInstallments,
       [person]: {
         ...current,
-        enabled: nextEnabled
+        enabled: nextEnabled,
+        effectiveFrom: nextEnabled ? getDefaultEffectiveMonth(current) : current.effectiveFrom
       }
     };
     setPartnerInstallments(nextState);
@@ -173,6 +185,16 @@ export function ConfigTab({
       [person]: {
         ...(prev[person] || { enabled: false, description: '' }),
         value: val >= 0 ? val : 0
+      }
+    }));
+  };
+
+  const handlePartnerEffectiveFromChange = (person: Person, monthKey: string) => {
+    setPartnerInstallments(prev => ({
+      ...prev,
+      [person]: {
+        ...(prev[person] || { enabled: false, value: 0, description: '' }),
+        effectiveFrom: monthKey
       }
     }));
   };
@@ -212,7 +234,8 @@ export function ConfigTab({
         item.enabled,
         item.value,
         item.description,
-        'Administrador'
+        'Administrador',
+        item.effectiveFrom || getDefaultEffectiveMonth(item)
       );
       setLocalFinancialSettings(updated);
       setPartnerSaveSuccess(person);
@@ -1776,6 +1799,27 @@ export function ConfigTab({
                               </span>
                             )}
                           </p>
+                        </div>
+
+                        <div>
+                          <label className={cn(
+                            "text-[10px] font-bold uppercase tracking-wider block mb-1 px-0.5",
+                            isEnabled ? "text-slate-400" : "text-slate-600"
+                          )}>
+                            Vigência (A partir de)
+                          </label>
+                          <input
+                            type="month"
+                            disabled={!isEnabled}
+                            value={isEnabled ? getDefaultEffectiveMonth(pState) : ''}
+                            onChange={(e) => handlePartnerEffectiveFromChange(person, e.target.value)}
+                            className={cn(
+                              "w-full rounded-xl px-3 py-2 text-xs font-mono outline-none transition-all",
+                              isEnabled 
+                                ? "bg-slate-950 border border-slate-700 focus:border-cyan-500 text-slate-200"
+                                : "bg-slate-950/30 border border-slate-800/60 text-slate-600 cursor-not-allowed opacity-50"
+                            )}
+                          />
                         </div>
 
                         <div>
